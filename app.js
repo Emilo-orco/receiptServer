@@ -8,6 +8,33 @@ const {simpleParser} = require("mailparser");
 const { ConfidentialClientApplication } = require("@azure/msal-node");
 const axios = require("axios");
 const { htmlToText } = require('html-to-text');
+const fs = require("fs");
+const path = require("path");
+
+const CACHE_FILE = path.join(__dirname, "msal-cache.json");
+
+
+const cachePlugin = {
+  beforeCacheAccess: async (cacheContext) => {
+    if (fs.existsSync(CACHE_FILE)) {
+      cacheContext.tokenCache.deserialize(
+        fs.readFileSync(CACHE_FILE, "utf8")
+      );
+    }
+  },
+
+  afterCacheAccess: async (cacheContext) => {
+    if (cacheContext.cacheHasChanged) {
+      fs.writeFileSync(
+        CACHE_FILE,
+        cacheContext.tokenCache.serialize(),
+        "utf8"
+      );
+
+      console.log("💾 Cache Microsoft sauvegardé");
+    }
+  }
+};
 
 const msalConfig = {
   auth: {
@@ -15,14 +42,21 @@ const msalConfig = {
     authority: `https://login.microsoftonline.com/${process.env.MS_TENANT_ID}`,
     clientSecret: process.env.MS_CLIENT_SECRET,
   },
+  cache: {
+    cachePlugin
+  }
 };
 
 const cca = new ConfidentialClientApplication(msalConfig);
+
+
+
 let microsoftAccount = {
   accessToken: null,
   refreshToken: null,
   expiresAt: null,
 };
+
 
 let microsoftWatcherStarted = false;
 
@@ -86,7 +120,10 @@ RULES:
 OUTPUT MUST BE VALID JSON ONLY.
 
 FIELDS (all required):
-- summary: max 2 short sentences
+- sender : email address of the sender
+- date : date of the email
+- subject : subject of the email
+- summary: concise but informative summary (3–6 sentences if needed). Include the key facts, important dates, locations, decisions, requests and context necessary to understand the email without reading the original. Avoid unnecessary wording, but never omit important information.
 - intent: 1 short phrase
 - urgency: low | normal | high | critical
 - requires_action: boolean
@@ -95,9 +132,37 @@ FIELDS (all required):
 - tone: neutral | positive | negative | angry | stressed | urgent
 - print: boolean
 - confidence: number 0 to 1
+- language: ISO 639-1 language code (en, fr, it, es, de, ...)
 
 THERMAL PRINTER RULE:
-Keep text compact. Avoid long sentences.
+The summary is the most important part of the ticket.
+Prefer completeness over brevity.
+Use short sentences, but include every important detail.
+Keep each sentence concise.
+
+LANGUAGE RULE:
+Determine the language of the original email (subject and body only).
+
+The "language" field MUST contain the ISO 639-1 code of the original email language.
+
+Examples:
+Italian email -> "language": "it"
+French email -> "language": "fr"
+English email -> "language": "en"
+Spanish email -> "language": "es"
+
+Write summary, intent and actions in that same language.
+Do not use the language of the prompt.
+Do not guess English by default.
+
+SUMMARY RULES:
+- The summary must allow someone to understand the entire email without opening it.
+- Include names, dates, times, locations and deadlines whenever present.
+- Include requests, obligations and decisions.
+- Mention attachments only if they are relevant.
+- Preserve important numbers and references.
+- Do not copy the email verbatim.
+- Do not invent information.
 
 CRITICAL OUTPUT RULE:
 Return ONLY JSON.
@@ -187,12 +252,11 @@ app.get("/auth/microsoft/callback", async (req, res) => {
     const response = await cca.acquireTokenByCode(tokenRequest);
 
     microsoftAccount.accessToken = response.accessToken;
-    microsoftAccount.refreshToken = response.refreshToken;
-    microsoftAccount.expiresAt = Date.now() + (response.expiresIn * 1000);
+    microsoftAccount.expiresAt = response.expiresOn.getTime();
 
     console.log("✅ Microsoft account connected");
 
-    startMicrosoftWatcher(); // 🔥 on démarre le watcher
+    startMicrosoftWatcher();
 
     res.send("Microsoft connected successfully.");
   } catch (err) {
@@ -201,9 +265,27 @@ app.get("/auth/microsoft/callback", async (req, res) => {
   }
 });
 
+const LAST_MESSAGE_FILE = "./last-message.json";
+
 let lastMessageId = null;
 
+if (fs.existsSync(LAST_MESSAGE_FILE)) {
+  lastMessageId = JSON.parse(
+    fs.readFileSync(LAST_MESSAGE_FILE)
+  ).id;
+
+  console.log("📌 Ultimo messaggio caricato:", lastMessageId);
+}
+
 async function startMicrosoftWatcher() {
+
+  console.log("START WATCHER CALLED");
+
+  if (microsoftWatcherStarted) {
+    console.log("Watcher already running");
+    return;
+  }
+
   if (microsoftWatcherStarted) return;
   microsoftWatcherStarted = true;
 
@@ -213,11 +295,25 @@ async function startMicrosoftWatcher() {
     try {
       // Refresh si expiré
       if (Date.now() > microsoftAccount.expiresAt - 60000) {
-        await refreshMicrosoftToken();
-      }
+
+        const accounts = await cca.getTokenCache().getAllAccounts();
+
+        const response = await cca.acquireTokenSilent({
+            account: accounts[0],
+            scopes: [
+              "User.Read",
+              "Mail.Read"
+            ]
+        });
+
+        microsoftAccount.accessToken = response.accessToken;
+        microsoftAccount.expiresAt = response.expiresOn.getTime();
+
+        console.log("🔄 Token Microsoft renouvelé");
+    }
 
       const response = await axios.get(
-        "https://graph.microsoft.com/v1.0/me/messages?$top=1&$orderby=receivedDateTime desc",
+        "https://graph.microsoft.com/v1.0/me/mailFolders/Inbox/messages?$top=1&$orderby=receivedDateTime desc",
         {
           headers: {
             Authorization: `Bearer ${microsoftAccount.accessToken}`,
@@ -233,6 +329,14 @@ async function startMicrosoftWatcher() {
       if (message.id === lastMessageId) return;
 
       lastMessageId = message.id;
+
+      fs.writeFileSync(
+        LAST_MESSAGE_FILE,
+        JSON.stringify({
+          id: lastMessageId
+        }),
+        "utf8"
+      );
 
       const from = message.from?.emailAddress?.address || "";
 
@@ -254,6 +358,10 @@ async function startMicrosoftWatcher() {
       };
 
       const analysis = await analyzeWithLLM(mailContent);
+      
+      if(analysis.response.print == false) {
+        return console.log("   ↳ LLM a décidé de ne pas imprimer ce mail");
+      }
 
       if (analysis) {
         sendToPrinter({ tiket_type: "mail", tiket: analysis });
@@ -305,39 +413,25 @@ async function analyzeWithLLM(mailContent) {
 
   // Building the ptn de prompt de merde
   const prompt = promptBuilder(mailContent);
-  console.log("   ↳ Prompt : ", prompt);
+  // console.log("   ↳ Prompt : ", prompt);
 
-  // Envoyer en socket.io au HP Prodesk pour analyse (ou à un endpoint local qui fait l'interface avec le LLM)
+  const response = await fetch("http://localhost:11434/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "mistral",
+      prompt: prompt,
+      stream: false
+    }),
+  });
 
+  const res = await response.json();
 
-  /* console.log("Contexte mdrr : ", mailContent)
-  return {
-    sender: mailContent.from,
-    subject: mailContent.subject,
-    body: mailContent.body,
-    summary: "Ceci est un résumé simulé du mail.",
-    urgency: "normale",
-    actions: ["Répondre", "Archiver"],
-  } */
-  /* try {
-    const res = await fetch(`${HP_PRODESK_URL}/analyze-mail`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(mailContent),
-    });
-    if (!res.ok) throw new Error(`HP répondu ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.error("❌ Erreur LLM:", err.message);
-    // Fallback : on imprime quand même sans analyse
-    return {
-      expediteur: mailContent.from,
-      sujet: mailContent.subject,
-      resume: "Analyse LLM indisponible",
-      urgence: "normale",
-      actions: [],
-    };
-  } */
+  res.response = JSON.parse(res.response.trim());
+
+  console.log("↳ Réponse LLM brute :", res);
+  
+  return res;
 }
 
 const handleNewEmail = async (accountName, client) => {
@@ -364,9 +458,14 @@ const handleNewEmail = async (accountName, client) => {
     // Envoyer le mail au LLM pour analyse
     const analysis = await analyzeWithLLM(mailContent);
 
+    if(analysis.response.print == false) {
+      return console.log("   ↳ LLM a décidé de ne pas imprimer ce mail");
+    }
+
     if (analysis) {
       sendToPrinter({ tiket_type: "mail", tiket: analysis });
     }
+    
   } finally {
     lock.release();
   }
@@ -412,9 +511,44 @@ const watchAccount = account => {
 }
 
 
-httpServer.listen(3003, () => {
+httpServer.listen(3003, async () => {
   console.log("Server running on port 3003");
 
+
+  // 🔥 Tentative de reconnexion Microsoft automatique
+  try {
+    const accounts = await cca.getTokenCache().getAllAccounts();
+
+    if (accounts.length > 0) {
+
+      console.log("🔑 Compte Microsoft trouvé dans le cache");
+
+      const response = await cca.acquireTokenSilent({
+          account: accounts[0],
+          scopes: [
+              "User.Read",
+              "Mail.Read",
+              "offline_access"
+          ]
+      });
+      microsoftAccount.accessToken = response.accessToken;
+      microsoftAccount.expiresAt = response.expiresOn.getTime();
+
+      console.log("✅ Microsoft reconnecté automatiquement");
+
+      startMicrosoftWatcher();
+
+    } else {
+      console.log("⚠️ Aucun compte Microsoft dans le cache");
+      console.log("➡️ Va sur /auth/microsoft pour connecter le compte");
+    }
+
+  } catch (err) {
+    console.error("❌ Impossible de récupérer le token Microsoft :", err.message);
+  }
+
+
+  // Gmail
   for(const account of MAIL_ACCOUNTS) {
     if (!account.auth.user || !account.auth.pass) {
       console.warn(`⚠️  [${account.name}] Pas de credentials — compte ignoré`);
